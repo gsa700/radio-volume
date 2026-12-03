@@ -14,6 +14,10 @@
 .EXAMPLE
   .\build.ps1            # build + update your install
   .\build.ps1 -NoDeploy  # just build into dist\
+
+.NOTES
+  Radio Volume - Copyright (C) 2026 David Erickson
+  SPDX-License-Identifier: GPL-3.0-or-later
 #>
 param([switch]$NoDeploy)
 

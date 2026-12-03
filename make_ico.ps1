@@ -1,4 +1,7 @@
-# Draws app.ico (the white radio mark on a blue rounded square) at every size Windows asks for.
+# Radio Volume - Copyright (C) 2026 David Erickson
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Draws app.ico(the white radio mark on a blue rounded square) at every size Windows asks for.
 # Run:  powershell -File make_ico.ps1
 Add-Type -AssemblyName System.Drawing
 

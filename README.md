@@ -96,4 +96,8 @@ this device** if you no longer want the radio played through your speakers.
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE).
+Copyright (C) 2026 David Erickson.
+
+Radio Volume is free software: you can redistribute it and/or modify it under the terms
+of the GNU General Public License, version 3 or (at your option) any later version. It
+comes with no warranty. See [LICENSE](LICENSE).

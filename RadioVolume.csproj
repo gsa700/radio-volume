@@ -12,6 +12,7 @@
     <PublishSingleFile>true</PublishSingleFile>
     <Version>1.1.0</Version>
     <Product>Radio Volume</Product>
+    <Copyright>Copyright (C) 2026 David Erickson. GPL-3.0-or-later.</Copyright>
     <Description>Tray volume control for a radio's USB audio input</Description>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <!-- WFO1000 is about the WinForms designer; this app builds its controls in code. -->
