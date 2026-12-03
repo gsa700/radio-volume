@@ -1,8 +1,8 @@
 # Radio Volume
 
-A tiny Windows system-tray volume control for **a radio's USB audio**. It gives one
-USB audio input its own slider, mute button and level meter, right by the clock,
-separate from the system volume.
+A tiny Windows system-tray volume control for **radios with USB audio**. Each radio's
+USB audio input gets its own named slider, mute button and level meter, right by the
+clock, separate from the system volume.
 
 ![The Radio Volume panel](docs/panel.png) &nbsp; ![Tray icon states](docs/tray.png)
 
@@ -14,25 +14,37 @@ separate from the system volume.
 
 ## What it does
 
-- **Tray icon:** a little radio whose face shows the current level as a bar, an X when
-  muted, and dims when the radio is off or unplugged.
-- **Panel** (left-click the icon): a vertical slider, a live level meter, the percent,
-  a mute button, and a gear that opens Windows' Recording devices dialog.
-- **Mouse wheel:** changes the level whenever the pointer is over the panel, or resting
-  on the tray icon without opening anything. One notch is 2%.
-- **Keys** (panel open): arrows, Page Up/Down, Home/End move the slider; `M` mutes;
-  `Esc` closes.
-- **Right-click menu:** choose the input device, Start with Windows, Recording devices,
-  Exit.
+- **Panel** (left-click the icon): one strip per radio, side by side. Each strip has the
+  radio's name, a vertical slider, a live level meter, the percent, a mute button, and a
+  gear for that radio's own settings.
+- **Tray icon:** a little radio whose face shows the first radio's level as a bar, an X
+  when muted, and dims when that radio is off or unplugged. Its tooltip lists every radio.
+- **Mouse wheel:** changes the level of whichever strip the pointer is over, or of the
+  first radio while the pointer rests on the tray icon. One notch is 2%.
+- **Keys** (panel open): arrows, Page Up/Down, Home/End move the slider; Tab moves to the
+  next radio; `M` mutes; `Esc` closes.
+- **Right-click menu:** Add radio, Start with Windows, Recording devices, Exit.
 
-The radio can be switched off and on freely; the app reconnects by itself.
+Radios can be switched off and on freely; the app reconnects by itself.
+
+## Several radios
+
+- **Add:** right-click the tray icon, open **Add radio** and pick the radio's input. You
+  are asked for a name; keep it short (it sits above the slider).
+- **Per radio** (the gear on its strip): **Rename**, change its **Input device**, **Move
+  left / right**, **Remove**. The first strip is the one the tray icon shows and the
+  wheel over the tray icon controls, so move your main radio there.
+
+Any Windows recording device works. The list is kept in
+`%APPDATA%\RadioVolume\settings.json`. Each radio needs its own Listen setup, below.
 
 ## How the audio gets to your speakers
 
 Radio Volume does **not** carry audio. Windows does, with its own Listen feature, and the
 app controls that input's level. Set Listen up once:
 
-1. Open Recording devices (the gear in the panel, or Win+R and `mmsys.cpl`).
+1. Open Recording devices (from a strip's gear menu or the tray menu, or Win+R and
+   `mmsys.cpl`).
 2. On the **Recording** tab, double-click the radio's USB audio device.
 3. On the **Listen** tab, tick **Listen to this device**, choose your speakers or audio
    interface under **Playback through this device**, and click Apply.
@@ -51,13 +63,8 @@ No audio arrives over USB until the radio is told to send it:
 | 980  | USB Function | **COM+AF In/Out** (the default) |
 
 Use the USB connector on the **main unit**; the one on the operation panel carries no
-audio. In Windows the radio appears as `Microphone (ADC1.0)`, which is the input Radio
-Volume picks by default.
-
-## Other radios and inputs
-
-Any Windows recording device works. Right-click the tray icon, open **Input device**
-and pick it; the choice is remembered in `%APPDATA%\RadioVolume\settings.json`.
+audio. In Windows the radio appears as `Microphone (ADC1.0)`. If it is plugged in the
+first time Radio Volume starts, it is added automatically as "TM-D750".
 
 ## Make the icon visible (Windows 11)
 

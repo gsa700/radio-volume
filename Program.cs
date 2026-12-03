@@ -1,7 +1,7 @@
 using System.Drawing.Imaging;
-using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using NAudio.CoreAudioApi;
 
@@ -23,13 +23,34 @@ static class Program
     }
 }
 
-/// <summary>Which input the app controls. Saved in %AppData%\RadioVolume\settings.json.</summary>
+/// <summary>One radio: a Windows recording device and the name shown on its strip.</summary>
+sealed class RadioConfig
+{
+    public string DeviceId { get; set; } = "";
+    public string Name { get; set; } = "";
+    /// <summary>The device's Windows name when last seen, for the tooltip while the radio is off.</summary>
+    public string DeviceName { get; set; } = "";
+}
+
+/// <summary>The radios, in strip order. Saved in %AppData%\RadioVolume\settings.json.</summary>
 sealed class Settings
 {
+    public List<RadioConfig> Radios { get; set; } = new();
+
+    /// <summary>True once the list has been set up (by default or by the user), so an emptied list stays empty.</summary>
+    public bool Initialized { get; set; }
+
+    /// <summary>Version 1.0 stored a single device here; read once and converted to a radio.</summary>
     public string? DeviceId { get; set; }
 
     static string FilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RadioVolume", "settings.json");
+
+    static readonly JsonSerializerOptions Json = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+    };
 
     public static Settings Load()
     {
@@ -42,16 +63,27 @@ sealed class Settings
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(this));
+            File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json));
         }
         catch { /* settings are a convenience; never crash over them */ }
     }
 }
 
+/// <summary>A configured radio at run time: its settings, its strip in the panel, and its device when present.</summary>
+sealed class Channel
+{
+    public required RadioConfig Config { get; init; }
+    public required Strip Strip { get; init; }
+    public MMDevice? Device;
+    public bool Connected, Muted;
+    public int Percent;
+}
+
 sealed class TrayContext : ApplicationContext
 {
-    // The TM-D750 shows up in Windows as "Microphone (ADC1.0)".
+    // The Kenwood TM-D750 shows up in Windows as "Microphone (ADC1.0)"; it is set up automatically on first run.
     const string DefaultDeviceHint = "ADC1.0";
+    const string DefaultDeviceName = "TM-D750";
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string RunValue = "RadioVolume";
     const int WheelStepPercent = 2;
@@ -62,10 +94,11 @@ sealed class TrayContext : ApplicationContext
     readonly VolumePanel _panel = new();
     readonly TrayWheelHook _wheelHook = new();
     readonly System.Windows.Forms.Timer _timer = new() { Interval = 50 };
-    readonly ToolStripMenuItem _deviceMenu = new("Input device");
+    readonly ToolStripMenuItem _addMenu = new("Add radio");
     readonly ToolStripMenuItem _startupItem = new("Start with Windows");
 
-    MMDevice? _device;
+    List<Channel> _channels = new();
+    ContextMenuStrip? _stripMenu;
     int _retryTicks, _themeTicks;
     string _iconKey = "";
     bool _lightTaskbar;
@@ -78,7 +111,7 @@ sealed class TrayContext : ApplicationContext
         // Version from the project file; anything after '+' is the git commit the build adds.
         menu.Items.Add(new ToolStripMenuItem("Radio Volume " + Application.ProductVersion.Split('+')[0]) { Enabled = false });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(_deviceMenu);
+        menu.Items.Add(_addMenu);
         menu.Items.Add(_startupItem);
         menu.Items.Add("Recording devices (Listen setting)...", null, (_, _) => OpenRecordingDevices());
         menu.Items.Add(new ToolStripSeparator());
@@ -88,53 +121,108 @@ sealed class TrayContext : ApplicationContext
 
         _tray.ContextMenuStrip = menu;
         _tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) TogglePanel(); };
-        // While the pointer rests on the tray icon, the mouse wheel changes the level.
+        // While the pointer rests on the tray icon, the mouse wheel changes the first radio's level.
         _tray.MouseMove += (_, _) => _wheelHook.Arm(Cursor.Position);
-        _wheelHook.Wheel += StepVolume;
+        _wheelHook.Wheel += notches => { if (_channels.Count > 0) StepVolume(_channels[0], notches); };
         _tray.Visible = true;
 
-        _panel.VolumeChanged += v => Try(() => _device!.AudioEndpointVolume.MasterVolumeLevelScalar = v);
-        _panel.MuteChanged += m => Try(() => _device!.AudioEndpointVolume.Mute = m);
-        _panel.SettingsRequested += OpenRecordingDevices;
         _panel.Deactivate += (_, _) => { _panel.Hide(); _panelHiddenAt = DateTime.UtcNow; };
 
         _lightTaskbar = ReadLightTaskbar();
-        _device = FindDevice();
+        SetUpFirstRun();
+        BuildChannels();
         _timer.Tick += (_, _) => Tick();
         _timer.Start();
+    }
+
+    // ---- Radios ------------------------------------------------------------------------------------------
+
+    List<MMDevice> CaptureDevices()
+    {
+        try { return _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active).ToList(); }
+        catch { return new List<MMDevice>(); }
+    }
+
+    /// <summary>"Microphone (2- USB Audio CODEC)" becomes "USB Audio CODEC": the hardware's own name.</summary>
+    static string HardwareName(string friendlyName)
+    {
+        var m = Regex.Match(friendlyName, @"\((?:\d+-\s*)?(.+)\)\s*$");
+        return m.Success ? m.Groups[1].Value.Trim() : friendlyName.Trim();
+    }
+
+    /// <summary>Converts a version 1.0 setting, or adds the TM-D750 if it is plugged in and nothing is set up yet.</summary>
+    void SetUpFirstRun()
+    {
+        if (_settings.Initialized) return;
+        var devices = CaptureDevices();
+
+        if (_settings.DeviceId != null)
+        {
+            var d = devices.FirstOrDefault(x => x.ID == _settings.DeviceId);
+            _settings.Radios.Add(new RadioConfig
+            {
+                DeviceId = _settings.DeviceId,
+                Name = d != null ? HardwareName(d.FriendlyName) : "Radio",
+                DeviceName = d?.FriendlyName ?? "",
+            });
+        }
+        else
+        {
+            var d = devices.FirstOrDefault(x => x.FriendlyName.Contains(DefaultDeviceHint, StringComparison.OrdinalIgnoreCase));
+            if (d == null) return; // radio not plugged in: look again next start
+            _settings.Radios.Add(new RadioConfig { DeviceId = d.ID, Name = DefaultDeviceName, DeviceName = d.FriendlyName });
+        }
+        _settings.DeviceId = null;
+        SaveSettings();
+    }
+
+    void SaveSettings()
+    {
+        _settings.Initialized = true;
+        _settings.Save();
+    }
+
+    /// <summary>Recreates the strips from the settings. Called at start and after add, remove or reorder.</summary>
+    void BuildChannels()
+    {
+        var old = _channels;
+        _channels = new List<Channel>();
+        foreach (var config in _settings.Radios)
+        {
+            var channel = new Channel { Config = config, Strip = new Strip() };
+            channel.Strip.VolumeChanged += v => Try(channel, d => d.AudioEndpointVolume.MasterVolumeLevelScalar = v);
+            channel.Strip.MuteChanged += m => Try(channel, d => d.AudioEndpointVolume.Mute = m);
+            channel.Strip.MenuRequested += () => ShowStripMenu(channel);
+            _channels.Add(channel);
+        }
+        AssignDevices();
+        _panel.SetStrips(_channels.Select(c => c.Strip).ToList());
+        foreach (var c in old) c.Strip.Dispose();
         Tick();
     }
 
-    MMDevice? FindDevice()
+    /// <summary>Gives each radio without a device its device, if it is present now.</summary>
+    void AssignDevices()
     {
-        try
-        {
-            var devices = _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
-            MMDevice? byHint = null;
-            foreach (var d in devices)
-            {
-                if (_settings.DeviceId != null && d.ID == _settings.DeviceId) return d;
-                if (byHint == null && d.FriendlyName.Contains(DefaultDeviceHint, StringComparison.OrdinalIgnoreCase)) byHint = d;
-            }
-            // Only fall back to the default radio when the user has not picked something else.
-            return _settings.DeviceId == null ? byHint : null;
-        }
-        catch { return null; }
+        if (_channels.All(c => c.Device != null)) return;
+        var devices = CaptureDevices();
+        foreach (var c in _channels)
+            c.Device ??= devices.FirstOrDefault(d => d.ID == c.Config.DeviceId);
     }
 
-    void Try(Action action)
+    static void Try(Channel channel, Action<MMDevice> action)
     {
-        if (_device == null) return;
-        try { action(); }
-        catch { _device = null; }
+        if (channel.Device == null) return;
+        try { action(channel.Device); }
+        catch { channel.Device = null; }
     }
 
     /// <summary>Mouse wheel over the tray icon: one notch is two percent.</summary>
-    void StepVolume(int notches)
+    void StepVolume(Channel channel, int notches)
     {
-        Try(() =>
+        Try(channel, d =>
         {
-            var ev = _device!.AudioEndpointVolume;
+            var ev = d.AudioEndpointVolume;
             int percent = (int)Math.Round(ev.MasterVolumeLevelScalar * 100) + notches * WheelStepPercent;
             ev.MasterVolumeLevelScalar = Math.Clamp(percent, 0, 100) / 100f;
         });
@@ -143,36 +231,44 @@ sealed class TrayContext : ApplicationContext
 
     void Tick()
     {
-        if (_device == null)
-        {
-            // Radio off or unplugged: look for it again every two seconds.
-            if (++_retryTicks >= 40) { _retryTicks = 0; _device = FindDevice(); }
-        }
+        // Radios that are off or unplugged: look for them again every two seconds.
+        if (++_retryTicks >= 40) { _retryTicks = 0; AssignDevices(); }
         if (++_themeTicks >= 40) { _themeTicks = 0; _lightTaskbar = ReadLightTaskbar(); }
 
-        float volume = 0, peak = 0;
-        bool muted = false;
-        string name = "Radio not connected";
-        if (_device != null)
+        foreach (var c in _channels)
         {
-            try
+            float volume = 0, peak = 0;
+            bool muted = false;
+            if (c.Device != null)
             {
-                if (_device.State != DeviceState.Active) throw new InvalidOperationException();
-                volume = _device.AudioEndpointVolume.MasterVolumeLevelScalar;
-                muted = _device.AudioEndpointVolume.Mute;
-                peak = _device.AudioMeterInformation.MasterPeakValue;
-                name = _device.FriendlyName;
+                try
+                {
+                    if (c.Device.State != DeviceState.Active) throw new InvalidOperationException();
+                    volume = c.Device.AudioEndpointVolume.MasterVolumeLevelScalar;
+                    muted = c.Device.AudioEndpointVolume.Mute;
+                    peak = c.Device.AudioMeterInformation.MasterPeakValue;
+                    c.Config.DeviceName = c.Device.FriendlyName;
+                }
+                catch { c.Device = null; }
             }
-            catch { _device = null; }
+            c.Connected = c.Device != null;
+            c.Muted = muted;
+            c.Percent = (int)Math.Round(volume * 100);
+            string device = c.Config.DeviceName.Length > 0 ? c.Config.DeviceName : "Input not found";
+            c.Strip.ShowState(c.Connected, c.Config.Name, c.Connected ? device : device + " (not connected)", volume, muted, peak);
         }
-
-        bool connected = _device != null;
-        _panel.ShowState(connected, name, volume, muted, peak);
-        UpdateIcon(connected, (int)Math.Round(volume * 100), muted);
+        UpdateIcon();
     }
 
-    void UpdateIcon(bool connected, int percent, bool muted)
+    // ---- Tray icon ---------------------------------------------------------------------------------------
+
+    /// <summary>The icon shows the first radio; the tooltip lists them all.</summary>
+    void UpdateIcon()
     {
+        var first = _channels.Count > 0 ? _channels[0] : null;
+        bool connected = first?.Connected ?? false, muted = first?.Muted ?? false;
+        int percent = first?.Percent ?? 0;
+
         int size = SystemInformation.SmallIconSize.Width;
         string key = $"{percent}|{muted}|{connected}|{_lightTaskbar}|{size}";
         if (key != _iconKey)
@@ -185,9 +281,11 @@ sealed class TrayContext : ApplicationContext
             if (old != IntPtr.Zero) DestroyIcon(old);
         }
 
-        string text = !connected ? "Radio volume: not connected"
-            : muted ? "Radio volume: muted"
-            : $"Radio volume: {percent}%";
+        string text = _channels.Count == 0
+            ? "Radio Volume: no radios set up"
+            : string.Join("\n", _channels.Select(c =>
+                $"{c.Config.Name}: {(!c.Connected ? "not connected" : c.Muted ? "muted" : c.Percent + "%")}"));
+        if (text.Length > 127) text = text[..124] + "..."; // Windows' limit for tray tooltips
         if (_tray.Text != text) _tray.Text = text;
     }
 
@@ -223,30 +321,89 @@ sealed class TrayContext : ApplicationContext
         _panel.ShowAbove(Cursor.Position);
     }
 
+    // ---- Menus -------------------------------------------------------------------------------------------
+
     void RefreshMenu()
     {
-        _deviceMenu.DropDownItems.Clear();
-        try
+        _addMenu.DropDownItems.Clear();
+        var used = _settings.Radios.Select(r => r.DeviceId).ToHashSet();
+        foreach (var d in CaptureDevices().Where(d => !used.Contains(d.ID)))
         {
-            foreach (var d in _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active))
-            {
-                var id = d.ID;
-                var item = new ToolStripMenuItem(d.FriendlyName) { Checked = _device != null && _device.ID == id };
-                item.Click += (_, _) =>
-                {
-                    _settings.DeviceId = id;
-                    _settings.Save();
-                    _device = FindDevice();
-                };
-                _deviceMenu.DropDownItems.Add(item);
-            }
+            string id = d.ID, friendly = d.FriendlyName;
+            _addMenu.DropDownItems.Add(friendly, null, (_, _) => AddRadio(id, friendly));
         }
-        catch { }
-        if (_deviceMenu.DropDownItems.Count == 0)
-            _deviceMenu.DropDownItems.Add(new ToolStripMenuItem("(no inputs found)") { Enabled = false });
+        if (_addMenu.DropDownItems.Count == 0)
+            _addMenu.DropDownItems.Add(new ToolStripMenuItem("(no other inputs found)") { Enabled = false });
 
         using var key = Registry.CurrentUser.OpenSubKey(RunKey);
         _startupItem.Checked = key?.GetValue(RunValue) != null;
+    }
+
+    void AddRadio(string deviceId, string friendlyName)
+    {
+        string? name = PromptDialog.Ask("Name for this radio", HardwareName(friendlyName));
+        if (name == null) return;
+        _settings.Radios.Add(new RadioConfig { DeviceId = deviceId, Name = name, DeviceName = friendlyName });
+        SaveSettings();
+        BuildChannels();
+    }
+
+    /// <summary>The gear on a strip: that radio's own settings.</summary>
+    void ShowStripMenu(Channel channel)
+    {
+        _stripMenu?.Dispose();
+        var menu = _stripMenu = new ContextMenuStrip();
+        var config = channel.Config;
+        int index = _settings.Radios.IndexOf(config);
+
+        menu.Items.Add("Rename...", null, (_, _) =>
+        {
+            string? name = PromptDialog.Ask("Name for this radio", config.Name);
+            if (name == null) return;
+            config.Name = name;
+            SaveSettings();
+        });
+
+        var inputs = new ToolStripMenuItem("Input device");
+        foreach (var d in CaptureDevices())
+        {
+            string id = d.ID, friendly = d.FriendlyName;
+            var item = new ToolStripMenuItem(friendly) { Checked = id == config.DeviceId };
+            item.Click += (_, _) =>
+            {
+                config.DeviceId = id;
+                config.DeviceName = friendly;
+                channel.Device = null;
+                AssignDevices();
+                SaveSettings();
+            };
+            inputs.DropDownItems.Add(item);
+        }
+        if (inputs.DropDownItems.Count == 0)
+            inputs.DropDownItems.Add(new ToolStripMenuItem("(no inputs found)") { Enabled = false });
+        menu.Items.Add(inputs);
+
+        menu.Items.Add(new ToolStripMenuItem("Move left", null, (_, _) => MoveRadio(index, -1)) { Enabled = index > 0 });
+        menu.Items.Add(new ToolStripMenuItem("Move right", null, (_, _) => MoveRadio(index, +1)) { Enabled = index >= 0 && index < _settings.Radios.Count - 1 });
+        menu.Items.Add("Remove", null, (_, _) =>
+        {
+            _settings.Radios.Remove(config);
+            SaveSettings();
+            BuildChannels();
+        });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Recording devices (Listen setting)...", null, (_, _) => OpenRecordingDevices());
+
+        menu.Show(Cursor.Position);
+    }
+
+    void MoveRadio(int index, int by)
+    {
+        int target = index + by;
+        if (index < 0 || target < 0 || target >= _settings.Radios.Count) return;
+        (_settings.Radios[index], _settings.Radios[target]) = (_settings.Radios[target], _settings.Radios[index]);
+        SaveSettings();
+        BuildChannels();
     }
 
     /// <summary>Opens the classic Sound dialog on its Recording tab, where each input's Listen tab lives.</summary>
@@ -351,7 +508,11 @@ static class Snapshot
     public static void Save(string path)
     {
         using var panel = new VolumePanel();
-        panel.ShowState(true, "Microphone (ADC1.0)", 0.45f, false, 0.25f);
+        var a = new Strip();
+        var b = new Strip();
+        panel.SetStrips(new List<Strip> { a, b });
+        a.ShowState(true, "TM-D750", "Microphone (ADC1.0)", 0.45f, false, 0.25f);
+        b.ShowState(true, "FT-991A", "Microphone (USB Audio CODEC)", 0.70f, true, 0f);
         panel.Location = new Point(200, 200);
         panel.Show();
         Application.DoEvents();

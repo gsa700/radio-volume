@@ -16,6 +16,7 @@ static class Theme
     public static readonly Color Thumb = Color.FromArgb(69, 69, 69);
     public static readonly Color Hover = Color.FromArgb(58, 58, 58);
     public static readonly Color MeterBack = Color.FromArgb(60, 60, 60);
+    public static readonly Color Field = Color.FromArgb(48, 48, 48);
 
     /// <summary>Windows 11's icon font, or Windows 10's (same glyph codes) when it is missing.</summary>
     public static readonly string GlyphFont = FontExists("Segoe Fluent Icons") ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";
@@ -79,35 +80,40 @@ static class Theme
         g.Restore(state);
     }
 
+    /// <summary>Dark title bar, rounded corners and a subtle border on Windows 11. Ignored on older Windows.</summary>
+    public static void StyleWindow(IntPtr handle, bool darkTitleBar = false)
+    {
+        int value = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(handle, 33, ref value, sizeof(int));
+        value = Border.R | Border.G << 8 | Border.B << 16;
+        DwmSetWindowAttribute(handle, 34, ref value, sizeof(int));
+        if (darkTitleBar) { value = 1; DwmSetWindowAttribute(handle, 20, ref value, sizeof(int)); }
+    }
+
     static bool FontExists(string name)
     {
         using var font = new Font(name, 10f);
         return string.Equals(font.Name, name, StringComparison.OrdinalIgnoreCase);
     }
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 }
 
-/// <summary>The flyout above the tray: a vertical channel strip with name, slider, level meter, percent and mute.</summary>
+/// <summary>The flyout above the tray: one vertical strip per radio, side by side.</summary>
 sealed class VolumePanel : Form, IMessageFilter
 {
     const int WheelStepPercent = 2;
 
-    readonly RadioLogo _logo = new();
-    readonly Label _percent = new();
-    readonly Slider _slider = new();
-    readonly MeterBar _meter = new();
-    readonly GlyphButton _mute = new();
-    readonly GlyphButton _settings = new();
-    readonly ToolTip _tips = new();
-    bool _connected, _muted;
-
-    public event Action<float>? VolumeChanged;
-    public event Action<bool>? MuteChanged;
-    public event Action? SettingsRequested;
+    readonly Label _empty = new();
+    List<Strip> _strips = new();
+    Point _anchor;
+    bool _layingOut;
 
     public VolumePanel()
     {
-        AutoScaleDimensions = new SizeF(96F, 96F);
-        AutoScaleMode = AutoScaleMode.Dpi;
+        // Sizes are computed from the window's DPI in Relayout, so strips added later come out right too.
+        AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
@@ -115,37 +121,19 @@ sealed class VolumePanel : Form, IMessageFilter
         StartPosition = FormStartPosition.Manual;
         BackColor = Theme.Back;
         ForeColor = Theme.Text;
-        Font = new Font("Segoe UI", 9F);
         Text = "Radio volume";
-        ClientSize = new Size(120, 298);
 
-        _logo.SetBounds(45, 6, 30, 30);
+        _empty.Text = "No radios set up.\n\nRight-click the tray icon and choose Add radio.";
+        _empty.ForeColor = Theme.SubText;
+        _empty.TextAlign = ContentAlignment.MiddleCenter;
+        _empty.Dock = DockStyle.Fill;
+        Controls.Add(_empty);
 
-        _slider.SetBounds(33, 36, 40, 178);
-        _slider.UserChanged += v =>
-        {
-            _percent.Text = v + "%";
-            VolumeChanged?.Invoke(v / 100f);
-        };
-
-        _meter.SetBounds(79, 47, 5, 156);
-
-        _percent.SetBounds(8, 216, 104, 26);
-        _percent.Font = new Font("Segoe UI Semibold", 12F);
-        _percent.TextAlign = ContentAlignment.MiddleCenter;
-
-        _mute.SetBounds(18, 248, 40, 40);
-        _mute.Click += (_, _) => { if (_connected) MuteChanged?.Invoke(!_muted); };
-
-        _settings.SetBounds(62, 248, 40, 40);
-        _settings.Glyph = Theme.SettingsGlyph;
-        _settings.Click += (_, _) => SettingsRequested?.Invoke();
-        _tips.SetToolTip(_settings, "Recording devices (Listen setting)");
-
-        Controls.AddRange(new Control[] { _logo,_slider, _meter, _percent, _mute, _settings });
-        ActiveControl = _slider;
+        Relayout();
         Application.AddMessageFilter(this);
     }
+
+    float Scale96 => DeviceDpi / 96f;
 
     // Keep the flyout out of Alt+Tab.
     protected override CreateParams CreateParams
@@ -156,30 +144,197 @@ sealed class VolumePanel : Form, IMessageFilter
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
-        // Windows 11: rounded corners and a subtle border. Ignored on older Windows.
-        int round = 2;
-        DwmSetWindowAttribute(Handle, 33, ref round, sizeof(int));
-        int border = Theme.Border.R | Theme.Border.G << 8 | Theme.Border.B << 16;
-        DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int));
+        Theme.StyleWindow(Handle);
+        Relayout();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        Relayout();
+    }
+
+    /// <summary>Replaces the strips shown. The caller owns the strips and disposes the old ones.</summary>
+    public void SetStrips(List<Strip> strips)
+    {
+        SuspendLayout();
+        foreach (var old in _strips) Controls.Remove(old);
+        _strips = strips;
+        foreach (var s in _strips) Controls.Add(s);
+        ResumeLayout();
+        Relayout();
+        if (Visible && _strips.Count > 0) _strips[0].Slider.Focus();
+    }
+
+    void Relayout()
+    {
+        if (_layingOut) return;
+        _layingOut = true;
+        float scale = Scale96;
+        if (_strips.Count == 0)
+        {
+            _empty.Visible = true;
+            _empty.Font = new Font("Segoe UI", 12f * scale, GraphicsUnit.Pixel);
+            Size = new Size((int)(210 * scale), (int)(120 * scale)); // borderless: window size is client size
+        }
+        else
+        {
+            _empty.Visible = false;
+            int x = 0;
+            for (int i = 0; i < _strips.Count; i++)
+            {
+                var s = _strips[i];
+                s.ApplyScale(scale);
+                s.ShowDivider = i > 0;
+                s.Location = new Point(x, 0);
+                x += s.Width;
+            }
+            Size = new Size(x, _strips[0].Height);
+        }
+        _layingOut = false;
+        if (Visible) Reposition();
     }
 
     /// <summary>Opens the panel just above the taskbar, centred on the pointer (which is on the tray icon).</summary>
     public void ShowAbove(Point pointer)
     {
-        var area = Screen.FromPoint(pointer).WorkingArea;
-        int x = Math.Clamp(pointer.X - Width / 2, area.Left + 8, Math.Max(area.Left + 8, area.Right - Width - 8));
-        Location = new Point(x, area.Bottom - Height - 8);
+        _anchor = pointer;
+        Reposition();
         Show();
         Activate();
-        _slider.Focus();
+        if (_strips.Count > 0) _strips[0].Slider.Focus();
     }
 
-    public void ShowState(bool connected, string name, float volume, bool muted, float peak)
+    void Reposition()
+    {
+        var area = Screen.FromPoint(_anchor).WorkingArea;
+        int x = Math.Clamp(_anchor.X - Width / 2, area.Left + 8, Math.Max(area.Left + 8, area.Right - Width - 8));
+        Location = new Point(x, area.Bottom - Height - 8);
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.KeyCode == Keys.Escape) { Hide(); e.Handled = true; }
+        else if (e.KeyCode == Keys.M)
+        {
+            (_strips.FirstOrDefault(s => s.Slider.Focused) ?? _strips.FirstOrDefault())?.ToggleMute();
+            e.Handled = true;
+        }
+        base.OnKeyDown(e);
+    }
+
+    /// <summary>The mouse wheel changes the level of whichever strip the pointer is over, with no click needed.</summary>
+    public bool PreFilterMessage(ref Message m)
+    {
+        const int WM_MOUSEWHEEL = 0x020A;
+        if (m.Msg != WM_MOUSEWHEEL || !Visible) return false;
+        var pointer = Cursor.Position;
+        if (!Bounds.Contains(pointer)) return false;
+        var local = PointToClient(pointer);
+        var strip = _strips.FirstOrDefault(s => s.Bounds.Contains(local));
+        int delta = (short)((long)m.WParam >> 16);
+        if (strip != null && delta != 0) strip.Slider.Step(Math.Sign(delta) * WheelStepPercent);
+        return true;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) Application.RemoveMessageFilter(this);
+        base.Dispose(disposing);
+    }
+}
+
+/// <summary>
+/// One radio's channel strip: radio mark, name, slider with level meter, percent, mute, and a gear that
+/// opens this radio's own menu.
+/// </summary>
+sealed class Strip : Control
+{
+    // Layout at 100% scaling; ApplyScale multiplies it up.
+    const int DesignWidth = 112, DesignHeight = 302;
+
+    readonly RadioLogo _logo = new();
+    readonly Label _name = new();
+    readonly Slider _slider = new();
+    readonly MeterBar _meter = new();
+    readonly Label _percent = new();
+    readonly GlyphButton _mute = new();
+    readonly GlyphButton _gear = new();
+    readonly ToolTip _tips = new();
+    bool _connected, _muted, _divider;
+    float _scale;
+
+    public event Action<float>? VolumeChanged;
+    public event Action<bool>? MuteChanged;
+    public event Action? MenuRequested;
+
+    public Strip()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
+            | ControlStyles.ResizeRedraw | ControlStyles.ContainerControl, true);
+        SetStyle(ControlStyles.Selectable, false);
+        BackColor = Theme.Back;
+        ForeColor = Theme.Text;
+
+        _name.ForeColor = Theme.SubText;
+        _name.TextAlign = ContentAlignment.MiddleCenter;
+        _name.AutoEllipsis = true;
+        _name.UseMnemonic = false;
+
+        _slider.UserChanged += v =>
+        {
+            _percent.Text = v + "%";
+            VolumeChanged?.Invoke(v / 100f);
+        };
+
+        _percent.TextAlign = ContentAlignment.MiddleCenter;
+
+        _mute.Click += (_, _) => ToggleMute();
+        _gear.Glyph = Theme.SettingsGlyph;
+        _gear.Click += (_, _) => MenuRequested?.Invoke();
+        _tips.SetToolTip(_gear, "Settings for this radio");
+
+        Controls.AddRange(new Control[] { _logo, _name, _slider, _meter, _percent, _mute, _gear });
+        ApplyScale(1f);
+    }
+
+    public Slider Slider => _slider;
+
+    /// <summary>Draws a thin line down the left edge, separating this strip from the one before it.</summary>
+    public bool ShowDivider
+    {
+        get => _divider;
+        set { if (value != _divider) { _divider = value; Invalidate(); } }
+    }
+
+    public void ApplyScale(float scale)
+    {
+        if (scale == _scale) return;
+        _scale = scale;
+        int S(float v) => (int)Math.Round(v * scale);
+
+        Size = new Size(S(DesignWidth), S(DesignHeight));
+        _logo.SetBounds(S(41), S(8), S(30), S(30));
+        _name.SetBounds(S(4), S(39), S(104), S(18));
+        _slider.SetBounds(S(29), S(60), S(40), S(158));
+        _meter.SetBounds(S(75), S(71), S(5), S(136));
+        _percent.SetBounds(S(4), S(220), S(104), S(28));
+        _mute.SetBounds(S(14), S(254), S(40), S(40));
+        _gear.SetBounds(S(58), S(254), S(40), S(40));
+
+        // Pixel-sized fonts so the text follows the same scale as everything else.
+        _name.Font = new Font("Segoe UI", 12f * scale, GraphicsUnit.Pixel);
+        _percent.Font = new Font("Segoe UI Semibold", 16f * scale, GraphicsUnit.Pixel);
+    }
+
+    public void ShowState(bool connected, string name, string deviceName, float volume, bool muted, float peak)
     {
         _connected = connected;
         _muted = muted;
-        // Device names are too long for the strip; the radio logo stands in, with the name in its tooltip.
-        if (_tips.GetToolTip(_logo) != name) _tips.SetToolTip(_logo, name);
+        if (_name.Text != name) _name.Text = name;
+        // The device's Windows name is long; it lives in the tooltip of the mark and the name.
+        if (_tips.GetToolTip(_logo) != deviceName) { _tips.SetToolTip(_logo, deviceName); _tips.SetToolTip(_name, deviceName); }
+
         _slider.Enabled = connected;
         _slider.Dimmed = muted;
         int v = Math.Clamp((int)Math.Round(volume * 100), 0, 100);
@@ -191,6 +346,7 @@ sealed class VolumePanel : Form, IMessageFilter
             if (_percent.Text != text) _percent.Text = text;
         }
         _percent.ForeColor = connected && !muted ? Theme.Text : Theme.SubText;
+        _name.ForeColor = connected ? Theme.SubText : Theme.Track;
         _mute.Glyph = Theme.VolumeGlyph(connected, muted, v);
         _mute.Enabled = connected;
         string tip = muted ? "Unmute" : "Mute";
@@ -199,34 +355,98 @@ sealed class VolumePanel : Form, IMessageFilter
         _logo.SetState(connected, muted, v);
     }
 
-    protected override void OnKeyDown(KeyEventArgs e)
+    public void ToggleMute()
     {
-        if (e.KeyCode == Keys.Escape) { Hide(); e.Handled = true; }
-        else if (e.KeyCode == Keys.M && _connected) { MuteChanged?.Invoke(!_muted); e.Handled = true; }
-        base.OnKeyDown(e);
+        if (_connected) MuteChanged?.Invoke(!_muted);
     }
 
-    /// <summary>The mouse wheel changes the level anywhere over the panel, with no click needed.</summary>
-    public bool PreFilterMessage(ref Message m)
+    protected override void OnPaint(PaintEventArgs e)
     {
-        const int WM_MOUSEWHEEL = 0x020A;
-        if (m.Msg != WM_MOUSEWHEEL || !Visible || !Bounds.Contains(Cursor.Position)) return false;
-        int delta = (short)((long)m.WParam >> 16);
-        if (delta != 0) _slider.Step(Math.Sign(delta) * WheelStepPercent);
-        return true;
+        e.Graphics.Clear(BackColor);
+        if (!_divider) return;
+        using var pen = new Pen(Theme.Border);
+        int inset = (int)(14 * _scale);
+        e.Graphics.DrawLine(pen, 0, inset, 0, Height - inset);
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) Application.RemoveMessageFilter(this);
+        if (disposing) _tips.Dispose();
         base.Dispose(disposing);
     }
-
-    [DllImport("dwmapi.dll")]
-    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 }
 
-/// <summary>The radio mark at the top of the panel, mirroring the tray icon's state.</summary>
+/// <summary>A small dark dialog asking for one line of text. Returns null when cancelled or left empty.</summary>
+static class PromptDialog
+{
+    public static string? Ask(string title, string initial)
+    {
+        using var form = new Form
+        {
+            Text = title,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            ShowInTaskbar = false,
+            ShowIcon = false,
+            TopMost = true,
+            StartPosition = FormStartPosition.Manual,
+            AutoScaleDimensions = new SizeF(96F, 96F),
+            AutoScaleMode = AutoScaleMode.Dpi,
+            Font = new Font("Segoe UI", 9F),
+            BackColor = Theme.Back,
+            ForeColor = Theme.Text,
+            ClientSize = new Size(284, 88),
+        };
+        var box = new TextBox
+        {
+            Text = initial,
+            MaxLength = 24,
+            BorderStyle = BorderStyle.FixedSingle,
+            BackColor = Theme.Field,
+            ForeColor = Theme.Text,
+        };
+        box.SetBounds(14, 14, 256, 23);
+        var ok = MakeButton("OK", DialogResult.OK);
+        ok.SetBounds(112, 50, 76, 26);
+        var cancel = MakeButton("Cancel", DialogResult.Cancel);
+        cancel.SetBounds(194, 50, 76, 26);
+        form.Controls.AddRange(new Control[] { box, ok, cancel });
+        form.AcceptButton = ok;
+        form.CancelButton = cancel;
+        form.HandleCreated += (_, _) => Theme.StyleWindow(form.Handle, darkTitleBar: true);
+        form.Shown += (_, _) => { form.Activate(); box.Focus(); box.SelectAll(); };
+
+        // Near the pointer, kept on screen.
+        var pointer = Cursor.Position;
+        var area = Screen.FromPoint(pointer).WorkingArea;
+        form.Location = new Point(
+            Math.Clamp(pointer.X - form.Width / 2, area.Left + 8, Math.Max(area.Left + 8, area.Right - form.Width - 8)),
+            Math.Clamp(pointer.Y - form.Height - 24, area.Top + 8, Math.Max(area.Top + 8, area.Bottom - form.Height - 8)));
+
+        if (form.ShowDialog() != DialogResult.OK) return null;
+        string text = box.Text.Trim();
+        return text.Length > 0 ? text : null;
+    }
+
+    static Button MakeButton(string text, DialogResult result)
+    {
+        var b = new Button
+        {
+            Text = text,
+            DialogResult = result,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Theme.Hover,
+            ForeColor = Theme.Text,
+            UseVisualStyleBackColor = false,
+        };
+        b.FlatAppearance.BorderColor = Theme.Border;
+        b.FlatAppearance.MouseOverBackColor = Theme.Thumb;
+        return b;
+    }
+}
+
+/// <summary>The radio mark at the top of a strip, mirroring that radio's level and mute state.</summary>
 sealed class RadioLogo : Control
 {
     bool _connected, _muted;
@@ -322,6 +542,12 @@ sealed class Slider : Control
         float inner = r * (_dragging ? 0.48f : _hover ? 0.68f : 0.56f);
         using var dot = new SolidBrush(live ? Theme.Accent : Theme.Track);
         g.FillEllipse(dot, cx - inner, y - inner, 2 * inner, 2 * inner);
+
+        if (Focused && ShowFocusCues)
+        {
+            using var ring = new Pen(Theme.Text, 1f);
+            g.DrawEllipse(ring, cx - r - 1.5f, y - r - 1.5f, 2 * r + 3, 2 * r + 3);
+        }
     }
 
     void SetFromY(int y)
@@ -357,6 +583,8 @@ sealed class Slider : Control
     protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Invalidate(); }
     protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; Invalidate(); }
     protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
 
     protected override bool IsInputKey(Keys keyData) =>
         keyData is Keys.Up or Keys.Down or Keys.Left or Keys.Right || base.IsInputKey(keyData);
