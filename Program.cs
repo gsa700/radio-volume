@@ -51,19 +51,37 @@ static class Log
     static readonly string FilePath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RadioVolume", "log.txt");
 
+    static readonly List<string> Pending = new();
+
     public static void Write(string message)
     {
-        try
+        lock (Gate)
         {
-            lock (Gate)
+            Pending.Add($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}  {message}");
+            if (Pending.Count > 500) Pending.RemoveAt(0);
+        }
+        Flush();
+    }
+
+    /// <summary>
+    /// Writes out any lines still waiting. A line that cannot be written (the file is briefly held by
+    /// something else, as can happen while Windows is starting) is kept and written with the next one.
+    /// </summary>
+    public static void Flush()
+    {
+        lock (Gate)
+        {
+            if (Pending.Count == 0) return;
+            try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
                 var info = new FileInfo(FilePath);
                 if (info.Exists && info.Length > 256 * 1024) File.Move(FilePath, FilePath + ".old", true);
-                File.AppendAllText(FilePath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}  {message}{Environment.NewLine}");
+                File.AppendAllLines(FilePath, Pending);
+                Pending.Clear();
             }
+            catch { /* logging must never break the app */ }
         }
-        catch { /* logging must never break the app */ }
     }
 }
 
@@ -144,6 +162,7 @@ sealed class TrayContext : ApplicationContext
     readonly Settings _settings = Settings.Load();
     MMDeviceEnumerator? _enumerator;
     string _scanError = "";
+    bool _startingAudio;
     readonly NotifyIcon _tray = new();
     readonly VolumePanel _panel = new();
     readonly TrayWheelHook _wheelHook = new();
@@ -267,18 +286,25 @@ sealed class TrayContext : ApplicationContext
     /// </summary>
     void StartAudioWhereNeeded()
     {
+        if (_startingAudio) return;
+        _startingAudio = true;
+        try { StartAudio(); }
+        finally { _startingAudio = false; }
+    }
+
+    void StartAudio()
+    {
         foreach (var c in _channels)
         {
             if (c.Audio != null || c.Device == null || c.Config.OutputId.Length == 0) continue;
             try
             {
-                var output = Devices(DataFlow.Render).FirstOrDefault(d => d.ID == c.Config.OutputId);
-                if (output == null)
+                if (Devices(DataFlow.Render).All(d => d.ID != c.Config.OutputId))
                 {
                     SetAudioStatus(c, $"not playing: output {c.Config.OutputName} is not available");
                     continue;
                 }
-                var audio = new Passthrough(c.Device, output);
+                var audio = new Passthrough(c.Config.DeviceId, c.Config.OutputId);
                 audio.Stopped += reason => { if (c.Audio == audio) StopAudio(c, "stopped: " + reason); };
                 c.Audio = audio;
                 c.AudioStatsAt = DateTime.UtcNow.AddSeconds(15);
@@ -400,7 +426,7 @@ sealed class TrayContext : ApplicationContext
     void Tick()
     {
         // Radios that are off or unplugged: look for them again every two seconds.
-        if (++_retryTicks >= 40) { _retryTicks = 0; AssignDevices(); StartAudioWhereNeeded(); }
+        if (++_retryTicks >= 40) { _retryTicks = 0; AssignDevices(); StartAudioWhereNeeded(); Log.Flush(); }
         if (++_themeTicks >= 40) { _themeTicks = 0; _lightTaskbar = ReadLightTaskbar(); }
 
         foreach (var c in _channels)
@@ -416,7 +442,9 @@ sealed class TrayContext : ApplicationContext
                     volume = c.Device.AudioEndpointVolume.MasterVolumeLevelScalar;
                     muted = c.Device.AudioEndpointVolume.Mute;
                     peak = c.Device.AudioMeterInformation.MasterPeakValue;
-                    c.Config.DeviceName = c.Device.FriendlyName;
+                    // Only on connecting: reading the name walks the device's whole property list, which
+                    // is far too slow to do twenty times a second.
+                    if (!c.Connected) c.Config.DeviceName = c.Device.FriendlyName;
                     SetStatus(c, "connected to " + c.Config.DeviceName);
                 }
                 catch (Exception ex) { Drop(c, ex.GetType().Name + ": " + ex.Message); }

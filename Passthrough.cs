@@ -23,11 +23,18 @@ sealed class Passthrough : IDisposable
     const int MaxMs = 150;          // beyond this the buffer is trimmed back to the target
     const int CaptureMs = 10, OutputMs = 20;
 
-    readonly MMDevice _outputDevice;
+    const int StartTimeoutMs = 5000, StopTimeoutMs = 2000;
+
+    // Everything audio is created, run and released on background threads of its own, never the window's
+    // thread. Windows ties objects made on the window thread to it, so every audio call (hundreds a second)
+    // would be routed through that thread: it cost half a CPU core and could stall the whole app.
+    readonly SynchronizationContext? _ui = SynchronizationContext.Current;
+    readonly object _gate = new();
+    MMDevice? _inputDevice, _outputDevice;
     WasapiCapture? _capture;
     WasapiOut? _output;
     DriftBuffer? _buffer;
-    bool _disposed;
+    volatile bool _disposed;
 
     /// <summary>Raised on the UI thread when either end stops by itself (device unplugged, format changed).</summary>
     public event Action<string>? Stopped;
@@ -35,54 +42,89 @@ sealed class Passthrough : IDisposable
     /// <summary>For the log: the formats at each end.</summary>
     public string Description { get; private set; } = "";
 
-    /// <summary>Takes ownership of <paramref name="output"/>; <paramref name="input"/> stays the caller's.</summary>
-    public Passthrough(MMDevice input, MMDevice output)
+    /// <summary>Starts carrying audio between the two devices, given by their Windows endpoint IDs.</summary>
+    public Passthrough(string inputId, string outputId)
     {
-        _outputDevice = output;
-        try
+        Exception? error = null;
+        var worker = OnAudioThread(() =>
         {
-            _capture = new WasapiCapture(input, true, CaptureMs);
-            var inFormat = _capture.WaveFormat;
-            var buffer = _buffer = new DriftBuffer(inFormat, TargetMs, MaxMs);
-            _capture.DataAvailable += (_, e) => buffer.Write(e.Buffer, e.BytesRecorded);
-            _capture.RecordingStopped += (_, e) => OnStopped("input", e.Exception);
-
-            int outRate;
-            using (var client = output.AudioClient) outRate = client.MixFormat.SampleRate;
-
-            ISampleProvider chain = buffer;
-            if (chain.WaveFormat.Channels == 1) chain = new MonoToStereoSampleProvider(chain);
-            if (chain.WaveFormat.SampleRate != outRate) chain = new WdlResamplingSampleProvider(chain, outRate);
-            Description = $"{inFormat.SampleRate} Hz {inFormat.Channels} ch in, {outRate} Hz {chain.WaveFormat.Channels} ch out";
-
-            _output = new WasapiOut(output, AudioClientShareMode.Shared, true, OutputMs);
-            _output.PlaybackStopped += (_, e) => OnStopped("output", e.Exception);
-            _output.Init(new SampleToWaveProvider(chain));
-            _output.Play();
-            _capture.StartRecording();
+            try { lock (_gate) Build(inputId, outputId); }
+            catch (Exception ex) { error = ex; }
+        });
+        if (!worker.Join(StartTimeoutMs))
+        {
+            Dispose();   // released in the background once the stuck start returns
+            throw new TimeoutException("the audio devices did not respond");
         }
-        catch
+        if (error != null)
         {
             Dispose();
-            throw;
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
         }
+    }
+
+    static Thread OnAudioThread(Action action)
+    {
+        var thread = new Thread(() => action()) { IsBackground = true, Name = "RadioVolume audio" };
+        thread.SetApartmentState(ApartmentState.MTA);
+        thread.Start();
+        return thread;
+    }
+
+    void Build(string inputId, string outputId)
+    {
+        using var enumerator = new MMDeviceEnumerator();
+        var input = _inputDevice = enumerator.GetDevice(inputId);
+        var output = _outputDevice = enumerator.GetDevice(outputId);
+
+        _capture = new WasapiCapture(input, true, CaptureMs);
+        var inFormat = _capture.WaveFormat;
+        var buffer = _buffer = new DriftBuffer(inFormat, TargetMs, MaxMs);
+        _capture.DataAvailable += (_, e) => buffer.Write(e.Buffer, e.BytesRecorded);
+        _capture.RecordingStopped += (_, e) => OnStopped("input", e.Exception);
+
+        int outRate;
+        using (var client = output.AudioClient) outRate = client.MixFormat.SampleRate;
+
+        ISampleProvider chain = buffer;
+        if (chain.WaveFormat.Channels == 1) chain = new MonoToStereoSampleProvider(chain);
+        if (chain.WaveFormat.SampleRate != outRate) chain = new WdlResamplingSampleProvider(chain, outRate);
+        Description = $"{inFormat.SampleRate} Hz {inFormat.Channels} ch in, {outRate} Hz {chain.WaveFormat.Channels} ch out";
+
+        _output = new WasapiOut(output, AudioClientShareMode.Shared, true, OutputMs);
+        _output.PlaybackStopped += (_, e) => OnStopped("output", e.Exception);
+        _output.Init(new SampleToWaveProvider(chain));
+        _output.Play();
+        _capture.StartRecording();
     }
 
     public string Stats() => _buffer?.Stats ?? "";
 
+    /// <summary>Called on an audio thread; passes the news to the UI thread.</summary>
     void OnStopped(string end, Exception? error)
     {
         if (_disposed) return;
-        Stopped?.Invoke(error == null ? $"{end} stopped" : $"{end} failed: {error.GetType().Name}: {error.Message}");
+        string reason = error == null ? $"{end} stopped" : $"{end} failed: {error.GetType().Name}: {error.Message}";
+        void Raise() { if (!_disposed) Stopped?.Invoke(reason); }
+        if (_ui != null) _ui.Post(_ => Raise(), null); else Raise();
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        try { _capture?.Dispose(); } catch { }
-        try { _output?.Dispose(); } catch { }
-        try { _outputDevice.Dispose(); } catch { }
+        var worker = OnAudioThread(() =>
+        {
+            lock (_gate)
+            {
+                try { _capture?.Dispose(); } catch { }
+                try { _output?.Dispose(); } catch { }
+                try { _inputDevice?.Dispose(); } catch { }
+                try { _outputDevice?.Dispose(); } catch { }
+            }
+        });
+        // Normally this takes a few milliseconds. If a device has stopped answering, carry on without it.
+        worker.Join(StopTimeoutMs);
     }
 }
 
