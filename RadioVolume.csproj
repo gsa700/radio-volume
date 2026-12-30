@@ -10,7 +10,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <Product>Radio Volume</Product>
     <Copyright>Copyright (C) 2026 David Erickson. GPL-3.0-or-later.</Copyright>
     <Description>Tray volume control for a radio's USB audio input</Description>

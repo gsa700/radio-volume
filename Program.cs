@@ -26,6 +26,10 @@ static class Program
         // Developer aid: "--snapshot file.png" renders the panel and tray icons to images and exits.
         if (args.Length == 2 && args[0] == "--snapshot") { Snapshot.Save(args[1]); return; }
 
+        // Developer aid: "--audiotest file.txt" runs the audio chain on synthetic input, with no devices, and
+        // writes what came out (levels, dropouts) to the file.
+        if (args.Length == 2 && args[0] == "--audiotest") { File.WriteAllText(args[1], AudioSelfTest.Run()); return; }
+
         using var mutex = new Mutex(true, "RadioVolume.SingleInstance", out bool first);
         if (!first) return;
 
@@ -70,6 +74,9 @@ sealed class RadioConfig
     public string Name { get; set; } = "";
     /// <summary>The device's Windows name when last seen, for the tooltip while the radio is off.</summary>
     public string DeviceName { get; set; } = "";
+    /// <summary>The output device the app plays this radio through; empty when the app does not carry its audio.</summary>
+    public string OutputId { get; set; } = "";
+    public string OutputName { get; set; } = "";
 }
 
 /// <summary>The radios, in strip order. Saved in %AppData%\RadioVolume\settings.json.</summary>
@@ -119,6 +126,10 @@ sealed class Channel
     public int Percent;
     /// <summary>Last status written to the log, so each change is logged once.</summary>
     public string Status = "";
+    /// <summary>The running audio path from this radio to its output, when there is one.</summary>
+    public Passthrough? Audio;
+    public string AudioStatus = "";
+    public DateTime AudioStatsAt;
 }
 
 sealed class TrayContext : ApplicationContext
@@ -184,7 +195,9 @@ sealed class TrayContext : ApplicationContext
     /// The active recording devices. <paramref name="fresh"/> asks Windows through a new enumerator, used when
     /// looking for a missing radio, so one made before the audio service was ready cannot keep failing.
     /// </summary>
-    List<MMDevice> CaptureDevices(bool fresh = false)
+    List<MMDevice> CaptureDevices(bool fresh = false) => Devices(DataFlow.Capture, fresh);
+
+    List<MMDevice> Devices(DataFlow flow, bool fresh = false)
     {
         try
         {
@@ -194,7 +207,7 @@ sealed class TrayContext : ApplicationContext
                 _enumerator = new MMDeviceEnumerator();
                 try { old?.Dispose(); } catch { }
             }
-            var list = _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active).ToList();
+            var list = _enumerator.EnumerateAudioEndPoints(flow, DeviceState.Active).ToList();
             _scanError = "";
             return list;
         }
@@ -221,11 +234,71 @@ sealed class TrayContext : ApplicationContext
     /// <summary>Lets go of a radio's device after an error, so the next scan looks for it again.</summary>
     static void Drop(Channel channel, string reason)
     {
+        StopAudio(channel, "stopped: input lost");
         var device = channel.Device;
         channel.Device = null;
         SetStatus(channel, "lost: " + reason);
         // Released here, on this thread, and not left for the garbage collector to do later.
         try { device?.Dispose(); } catch { }
+    }
+
+    // ---- Audio ---------------------------------------------------------------------------------------
+
+    static void SetAudioStatus(Channel channel, string status)
+    {
+        if (channel.AudioStatus == status) return;
+        channel.AudioStatus = status;
+        Log.Write($"{channel.Config.Name}: audio {status}");
+    }
+
+    static void StopAudio(Channel channel, string status)
+    {
+        var audio = channel.Audio;
+        if (audio == null) return;
+        channel.Audio = null;
+        string stats = audio.Stats();
+        try { audio.Dispose(); } catch { }
+        SetAudioStatus(channel, $"{status} ({stats})");
+    }
+
+    /// <summary>
+    /// Starts the audio path for every connected radio that has an output chosen and is not playing yet.
+    /// Called on each rescan, so audio comes back by itself after a radio or an output returns.
+    /// </summary>
+    void StartAudioWhereNeeded()
+    {
+        foreach (var c in _channels)
+        {
+            if (c.Audio != null || c.Device == null || c.Config.OutputId.Length == 0) continue;
+            try
+            {
+                var output = Devices(DataFlow.Render).FirstOrDefault(d => d.ID == c.Config.OutputId);
+                if (output == null)
+                {
+                    SetAudioStatus(c, $"not playing: output {c.Config.OutputName} is not available");
+                    continue;
+                }
+                var audio = new Passthrough(c.Device, output);
+                audio.Stopped += reason => { if (c.Audio == audio) StopAudio(c, "stopped: " + reason); };
+                c.Audio = audio;
+                c.AudioStatsAt = DateTime.UtcNow.AddSeconds(15);
+                SetAudioStatus(c, $"playing through {c.Config.OutputName} ({audio.Description})");
+            }
+            catch (Exception ex)
+            {
+                SetAudioStatus(c, $"not playing: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+    }
+
+    void SetOutput(Channel channel, string outputId, string outputName)
+    {
+        channel.Config.OutputId = outputId;
+        channel.Config.OutputName = outputName;
+        SaveSettings();
+        StopAudio(channel, "stopped: output changed");
+        if (outputId.Length == 0) SetAudioStatus(channel, "off");
+        StartAudioWhereNeeded();
     }
 
     /// <summary>"Microphone (2- USB Audio CODEC)" becomes "USB Audio CODEC": the hardware's own name.</summary>
@@ -271,6 +344,7 @@ sealed class TrayContext : ApplicationContext
     void BuildChannels()
     {
         var old = _channels;
+        foreach (var c in old) StopAudio(c, "stopped: radios changed");
         _channels = new List<Channel>();
         foreach (var config in _settings.Radios)
         {
@@ -281,6 +355,7 @@ sealed class TrayContext : ApplicationContext
             _channels.Add(channel);
         }
         AssignDevices();
+        StartAudioWhereNeeded();
         _panel.SetStrips(_channels.Select(c => c.Strip).ToList());
         foreach (var c in old)
         {
@@ -325,7 +400,7 @@ sealed class TrayContext : ApplicationContext
     void Tick()
     {
         // Radios that are off or unplugged: look for them again every two seconds.
-        if (++_retryTicks >= 40) { _retryTicks = 0; AssignDevices(); }
+        if (++_retryTicks >= 40) { _retryTicks = 0; AssignDevices(); StartAudioWhereNeeded(); }
         if (++_themeTicks >= 40) { _themeTicks = 0; _lightTaskbar = ReadLightTaskbar(); }
 
         foreach (var c in _channels)
@@ -350,7 +425,19 @@ sealed class TrayContext : ApplicationContext
             c.Muted = muted;
             c.Percent = (int)Math.Round(volume * 100);
             string device = c.Config.DeviceName.Length > 0 ? c.Config.DeviceName : "Input not found";
-            c.Strip.ShowState(c.Connected, c.Config.Name, c.Connected ? device : device + " (not connected)", volume, muted, peak);
+            string tip = c.Connected ? device : device + " (not connected)";
+            if (c.Audio != null) tip += "\nPlaying through " + c.Config.OutputName;
+            else if (c.Config.OutputId.Length > 0) tip += "\nNot playing through " + c.Config.OutputName;
+            c.Strip.ShowState(c.Connected, c.Config.Name, tip, volume, muted, peak);
+
+            // A line of audio health shortly after starting, then every six hours.
+            if (c.Audio != null && DateTime.UtcNow >= c.AudioStatsAt)
+            {
+                Log.Write($"{c.Config.Name}: audio {c.Audio.Stats()}");
+                // RADIOVOLUME_STATS_SECONDS shortens the interval when tuning or diagnosing.
+                c.AudioStatsAt = DateTime.UtcNow + (int.TryParse(Environment.GetEnvironmentVariable("RADIOVOLUME_STATS_SECONDS"), out int s) && s > 0
+                    ? TimeSpan.FromSeconds(s) : TimeSpan.FromHours(6));
+            }
         }
         UpdateIcon();
     }
@@ -478,6 +565,24 @@ sealed class TrayContext : ApplicationContext
             inputs.DropDownItems.Add(new ToolStripMenuItem("(no inputs found)") { Enabled = false });
         menu.Items.Add(inputs);
 
+        // Where the app plays this radio. Off leaves the audio to Windows' Listen feature, or unheard.
+        var outputs = new ToolStripMenuItem("Play through");
+        var off = new ToolStripMenuItem("Off") { Checked = config.OutputId.Length == 0 };
+        off.Click += (_, _) => SetOutput(channel, "", "");
+        outputs.DropDownItems.Add(off);
+        outputs.DropDownItems.Add(new ToolStripSeparator());
+        var renderers = Devices(DataFlow.Render);
+        foreach (var d in renderers)
+        {
+            string id = d.ID, friendly = SafeName(d);
+            var item = new ToolStripMenuItem(friendly) { Checked = id == config.OutputId };
+            item.Click += (_, _) => SetOutput(channel, id, friendly);
+            outputs.DropDownItems.Add(item);
+        }
+        if (config.OutputId.Length > 0 && renderers.All(d => d.ID != config.OutputId))
+            outputs.DropDownItems.Add(new ToolStripMenuItem(config.OutputName + " (not available)") { Checked = true, Enabled = false });
+        menu.Items.Add(outputs);
+
         menu.Items.Add(new ToolStripMenuItem("Move left", null, (_, _) => MoveRadio(index, -1)) { Enabled = index > 0 });
         menu.Items.Add(new ToolStripMenuItem("Move right", null, (_, _) => MoveRadio(index, +1)) { Enabled = index >= 0 && index < _settings.Radios.Count - 1 });
         menu.Items.Add("Remove", null, (_, _) =>
@@ -518,6 +623,7 @@ sealed class TrayContext : ApplicationContext
     protected override void ExitThreadCore()
     {
         _timer.Stop();
+        foreach (var c in _channels) StopAudio(c, "stopped: exiting");
         _wheelHook.Dispose();
         _tray.Visible = false;
         _tray.Dispose();
