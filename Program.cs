@@ -28,7 +28,38 @@ static class Program
 
         using var mutex = new Mutex(true, "RadioVolume.SingleInstance", out bool first);
         if (!first) return;
+
+        Log.Write("Started, version " + Application.ProductVersion.Split('+')[0]);
+        Application.ThreadException += (_, e) => Log.Write("Error: " + e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write("Fatal error: " + e.ExceptionObject);
         Application.Run(new TrayContext());
+        Log.Write("Exited");
+    }
+}
+
+/// <summary>
+/// A small log in %AppData%\RadioVolume\log.txt: starts, each radio connecting or dropping out, and the
+/// reason. Audio errors are otherwise invisible, since the app just shows the radio as not connected.
+/// </summary>
+static class Log
+{
+    static readonly object Gate = new();
+    static readonly string FilePath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RadioVolume", "log.txt");
+
+    public static void Write(string message)
+    {
+        try
+        {
+            lock (Gate)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+                var info = new FileInfo(FilePath);
+                if (info.Exists && info.Length > 256 * 1024) File.Move(FilePath, FilePath + ".old", true);
+                File.AppendAllText(FilePath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}  {message}{Environment.NewLine}");
+            }
+        }
+        catch { /* logging must never break the app */ }
     }
 }
 
@@ -86,6 +117,8 @@ sealed class Channel
     public MMDevice? Device;
     public bool Connected, Muted;
     public int Percent;
+    /// <summary>Last status written to the log, so each change is logged once.</summary>
+    public string Status = "";
 }
 
 sealed class TrayContext : ApplicationContext
@@ -98,7 +131,8 @@ sealed class TrayContext : ApplicationContext
     const int WheelStepPercent = 2;
 
     readonly Settings _settings = Settings.Load();
-    readonly MMDeviceEnumerator _enumerator = new();
+    MMDeviceEnumerator? _enumerator;
+    string _scanError = "";
     readonly NotifyIcon _tray = new();
     readonly VolumePanel _panel = new();
     readonly TrayWheelHook _wheelHook = new();
@@ -146,10 +180,52 @@ sealed class TrayContext : ApplicationContext
 
     // ---- Radios ------------------------------------------------------------------------------------------
 
-    List<MMDevice> CaptureDevices()
+    /// <summary>
+    /// The active recording devices. <paramref name="fresh"/> asks Windows through a new enumerator, used when
+    /// looking for a missing radio, so one made before the audio service was ready cannot keep failing.
+    /// </summary>
+    List<MMDevice> CaptureDevices(bool fresh = false)
     {
-        try { return _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active).ToList(); }
-        catch { return new List<MMDevice>(); }
+        try
+        {
+            if (fresh || _enumerator == null)
+            {
+                var old = _enumerator;
+                _enumerator = new MMDeviceEnumerator();
+                try { old?.Dispose(); } catch { }
+            }
+            var list = _enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active).ToList();
+            _scanError = "";
+            return list;
+        }
+        catch (Exception ex)
+        {
+            string text = ex.GetType().Name + ": " + ex.Message;
+            if (text != _scanError) { _scanError = text; Log.Write("Listing inputs failed: " + text); }
+            return new List<MMDevice>();
+        }
+    }
+
+    static string SafeName(MMDevice device)
+    {
+        try { return device.FriendlyName; } catch { return "(unnamed)"; }
+    }
+
+    static void SetStatus(Channel channel, string status)
+    {
+        if (channel.Status == status) return;
+        channel.Status = status;
+        Log.Write($"{channel.Config.Name}: {status}");
+    }
+
+    /// <summary>Lets go of a radio's device after an error, so the next scan looks for it again.</summary>
+    static void Drop(Channel channel, string reason)
+    {
+        var device = channel.Device;
+        channel.Device = null;
+        SetStatus(channel, "lost: " + reason);
+        // Released here, on this thread, and not left for the garbage collector to do later.
+        try { device?.Dispose(); } catch { }
     }
 
     /// <summary>"Microphone (2- USB Audio CODEC)" becomes "USB Audio CODEC": the hardware's own name.</summary>
@@ -206,7 +282,11 @@ sealed class TrayContext : ApplicationContext
         }
         AssignDevices();
         _panel.SetStrips(_channels.Select(c => c.Strip).ToList());
-        foreach (var c in old) c.Strip.Dispose();
+        foreach (var c in old)
+        {
+            c.Strip.Dispose();
+            try { c.Device?.Dispose(); } catch { }
+        }
         Tick();
     }
 
@@ -214,16 +294,20 @@ sealed class TrayContext : ApplicationContext
     void AssignDevices()
     {
         if (_channels.All(c => c.Device != null)) return;
-        var devices = CaptureDevices();
-        foreach (var c in _channels)
-            c.Device ??= devices.FirstOrDefault(d => d.ID == c.Config.DeviceId);
+        var devices = CaptureDevices(fresh: true);
+        foreach (var c in _channels.Where(c => c.Device == null))
+        {
+            c.Device = devices.FirstOrDefault(d => d.ID == c.Config.DeviceId);
+            if (c.Device == null)
+                SetStatus(c, $"not found among {devices.Count} active inputs: " + string.Join("; ", devices.Select(SafeName)));
+        }
     }
 
     static void Try(Channel channel, Action<MMDevice> action)
     {
         if (channel.Device == null) return;
         try { action(channel.Device); }
-        catch { channel.Device = null; }
+        catch (Exception ex) { Drop(channel, ex.GetType().Name + ": " + ex.Message); }
     }
 
     /// <summary>Mouse wheel over the tray icon: one notch is two percent.</summary>
@@ -252,13 +336,15 @@ sealed class TrayContext : ApplicationContext
             {
                 try
                 {
-                    if (c.Device.State != DeviceState.Active) throw new InvalidOperationException();
+                    var state = c.Device.State;
+                    if (state != DeviceState.Active) throw new InvalidOperationException("Windows reports the input as " + state);
                     volume = c.Device.AudioEndpointVolume.MasterVolumeLevelScalar;
                     muted = c.Device.AudioEndpointVolume.Mute;
                     peak = c.Device.AudioMeterInformation.MasterPeakValue;
                     c.Config.DeviceName = c.Device.FriendlyName;
+                    SetStatus(c, "connected to " + c.Config.DeviceName);
                 }
-                catch { c.Device = null; }
+                catch (Exception ex) { Drop(c, ex.GetType().Name + ": " + ex.Message); }
             }
             c.Connected = c.Device != null;
             c.Muted = muted;
@@ -382,7 +468,7 @@ sealed class TrayContext : ApplicationContext
             {
                 config.DeviceId = id;
                 config.DeviceName = friendly;
-                channel.Device = null;
+                Drop(channel, "input changed to " + friendly);
                 AssignDevices();
                 SaveSettings();
             };
