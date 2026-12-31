@@ -46,6 +46,9 @@ Start-Sleep -Seconds 1
 
 New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
 Copy-Item $built $dest -Force
-Start-Process -FilePath $dest
+# Launched through Explorer so the app always runs as an ordinary desktop program, as it does at sign-in.
+# Started directly from a terminal that belongs to a packaged (MSIX) app, it would inherit that app's
+# private, redirected copy of %APPDATA% and read different settings from the ones used at sign-in.
+Start-Process explorer.exe -ArgumentList "`"$dest`""
 Write-Host "==> Updated and relaunched: $dest" -ForegroundColor Green
 Write-Host "    (settings in %APPDATA%\RadioVolume preserved)"
